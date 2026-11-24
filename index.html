@@ -541,7 +541,7 @@ main.content{padding:16px 14px 4px;}
     <div class="help-p">Your day looks different depending on your role (set by your manager) — <b>Operations</b> or <b>Admin</b>.</div>
     <div class="help-step"><div class="n">1</div><div><div class="t">Clock In</div><div class="d">Tap it the moment you start — this is what starts your paid time. If your role is Admin, that's it — you're on the clock with nothing else to fill out, and a Clock Out button is waiting whenever your shift ends.</div></div></div>
     <div class="help-step"><div class="n">2</div><div><div class="t">Pre-Trip (Operations only)</div><div class="d">Pick your vehicle, confirm the inspection, and confirm you've signed the paper sheet. No vehicle today? Choose "No Vehicle" to skip straight to the next step.</div></div></div>
-    <div class="help-step"><div class="n">3</div><div><div class="t">Log every job you head to (Operations only)</div><div class="d">Search the job by name and tap it, then confirm "Yes, I'm headed there" on the pop-up — that double-check keeps you from logging time to the wrong job. Not on a Mitigation job? Choose <b>Meeting</b>, <b>Cleanings</b>, or <b>Equipment Cleaning</b> from the top of the list, whichever fits. You can switch jobs as many times as you need during the day.</div></div></div>
+    <div class="help-step"><div class="n">3</div><div><div class="t">Log every job you head to (Operations only)</div><div class="d">Search the job by name and tap it, then confirm "Yes, I'm headed there" on the pop-up — that double-check keeps you from logging time to the wrong job. For work that isn't a customer job, tap <b>Misc</b>, give it a short name (like "Cleaning van") and a brief description. Not on a Mitigation job? Choose <b>Meeting</b>, <b>Cleanings</b>, or <b>Equipment Cleaning</b> from the top of the list, whichever fits. You can switch jobs as many times as you need during the day.</div></div></div>
     <div class="help-step"><div class="n">4</div><div><div class="t">Back to the shop (Operations only)</div><div class="d">Called back in later? The app offers "Clock Back In" — no need to redo your Pre-Trip.</div></div></div>
     <div class="help-step"><div class="n">5</div><div><div class="t">Post-Trip &amp; Clock Out (Operations only)</div><div class="d">Confirm the vehicle's clean and fueled, confirm your paper sheet, then Clock Out.</div></div></div>
   </div>
@@ -960,6 +960,17 @@ main.content{padding:16px 14px 4px;}
   <div id="dryingVisitBody"></div>
 </div></div>
 
+<!-- Misc job: name the work + short description -->
+<div class="overlay" id="modalMiscJob" style="align-items:center;padding:16px;"><div class="sheet" style="border-radius:20px;max-width:420px;padding:22px 20px 20px;">
+  <div class="card-eyebrow">Misc job</div>
+  <div style="font-size:19px;font-weight:800;margin:4px 0 6px;">What are you working on?</div>
+  <div class="hint" style="margin-top:0;">For work that isn't a customer job. Give it a short name of your own &mdash; like <b>Cleaning van</b>, <b>Parts run</b> or <b>Shop organizing</b> &mdash; not a customer's name.</div>
+  <div class="field"><label>Name of the work</label><input id="miscJobName" maxlength="40" placeholder="e.g. Cleaning van" autocomplete="off"></div>
+  <div class="field"><label>Brief description</label><textarea id="miscJobDesc" rows="3" maxlength="300" placeholder="e.g. Washed and restocked Van 2 after the Delgado job" style="width:100%;box-sizing:border-box;font-size:16px;padding:12px;border:1.5px solid var(--line);border-radius:10px;font-family:inherit;"></textarea></div>
+  <button class="btn btn-gold" onclick="confirmMiscJob()">Start</button>
+  <button class="btn btn-ghost" style="margin-top:10px;" onclick="cancelMiscJob()">Cancel</button>
+</div></div>
+
 <!-- "Are you headed to ___?" confirmation before any job is logged -->
 <div class="overlay" id="modalConfirmJob" style="align-items:center;padding:16px;"><div class="sheet" style="border-radius:20px;max-width:400px;text-align:center;padding:26px 20px 22px;">
   <div class="card-eyebrow">Confirm your job</div>
@@ -984,7 +995,7 @@ const BACKEND_READY = CONFIG.API_URL && CONFIG.API_URL.indexOf('REPLACE_WITH') !
 // update-check below fetches the live index.html and compares this value to
 // notice a new deploy even on a device that's had the app open all day and
 // hasn't reloaded on its own. See project log, 2026-09-22.
-const BUILD_ID = "2026-11-17T15-20";
+const BUILD_ID = "2026-11-24T11-20";
 
 /* ============ DARK MODE ============ */
 const DARK_MODE_KEY = 'vodaTimeTrackerDarkMode';
@@ -4971,6 +4982,7 @@ function startJob(){
   const name = officialJobName(typed, pinnedJobLabelsForCurrentUser());
   if(!name){ showToast(`"${typed}" isn't on the job list — pick it from the list, or ask an admin to add it`); renderJobSearchResults(typed); return; }
   input.value = name;
+  if(name === MISC_JOB_LABEL){ openMiscJobPrompt('start'); return; }
   askConfirmJob(name);
 }
 function askConfirmJob(name){
@@ -5010,7 +5022,7 @@ function returnToShop(){
 function startLunch(){
   const active = activeJobLog();
   // Remember which job they were on so it picks right back up after lunch
-  todayEntry.resumeJobAfterLunch = active ? { jobName: active.jobName, jobId: active.jobId || null } : null;
+  todayEntry.resumeJobAfterLunch = active ? { jobName: active.jobName, jobId: active.jobId || null, miscDescription: active.miscDescription || '' } : null;
   if(active) active.endedAt = nowIso();
   const shifts = ensureShifts(todayEntry);
   const current = shifts[shifts.length-1];
@@ -5035,7 +5047,7 @@ function endLunch(){
   const resume = todayEntry.resumeJobAfterLunch;
   todayEntry.resumeJobAfterLunch = null;
   if(resume && resume.jobName){
-    todayEntry.jobLogs.push({ id: uid('JL'), jobName: resume.jobName, jobId: resume.jobId, startedAt: nowIso(), endedAt: null });
+    todayEntry.jobLogs.push({ id: uid('JL'), jobName: resume.jobName, jobId: resume.jobId, ...(resume.miscDescription ? { miscDescription: resume.miscDescription } : {}), startedAt: nowIso(), endedAt: null });
   }
   persistToday();
   renderToday();
@@ -5084,7 +5096,7 @@ function jobLogRowsHtml(){
   const rows = todayEntry.jobLogs.map(jl=>{
     const dur = fmtClock(new Date(jl.endedAt||nowIso()) - new Date(jl.startedAt));
     return `<div class="log-item">
-      <div><div class="nm">${escapeHtml(jl.jobName)}</div><div class="tm">${fmtTime(jl.startedAt)} &ndash; ${jl.endedAt? fmtTime(jl.endedAt) : 'now'}</div></div>
+      <div><div class="nm">${jobNameHtml(jl)}</div><div class="tm">${fmtTime(jl.startedAt)} &ndash; ${jl.endedAt? fmtTime(jl.endedAt) : 'now'}</div></div>
       <div class="dur">${dur}</div>
     </div>`;
   }).join('');
@@ -5098,7 +5110,13 @@ const MEETING_JOB_LABEL = 'Meeting';
 const CLEANINGS_JOB_LABEL = 'Cleanings';
 const EQUIPMENT_CLEANING_JOB_LABEL = 'Equipment Cleaning';
 const PRINTING_JOB_LABEL = 'Printing';
-const PINNED_JOB_LABELS = [MEETING_JOB_LABEL, CLEANINGS_JOB_LABEL, EQUIPMENT_CLEANING_JOB_LABEL];
+// "Misc" is for work that isn't a customer job (cleaning a van, a parts
+// run, shop organizing...). Picking it asks the tech to name the work and
+// describe it; the time is logged as "Misc — <their name>", never linked to
+// a Job Tracker job, with the description kept on the job log.
+const MISC_JOB_LABEL = 'Misc';
+const MISC_PREFIX = 'Misc — ';
+const PINNED_JOB_LABELS = [MEETING_JOB_LABEL, CLEANINGS_JOB_LABEL, EQUIPMENT_CLEANING_JOB_LABEL, MISC_JOB_LABEL];
 // Printing is only pinned for employees whose Job Title is "Print & Ops"
 // (currently just Miguel) — everyone else's pinned list is unchanged.
 function pinnedJobLabelsForCurrentUser(){
@@ -5133,7 +5151,48 @@ function selectJobSearchResult(name){
   if(input) input.value = name;
   const box = document.getElementById('jobSearchResults');
   if(box) box.classList.remove('show');
+  if(name === MISC_JOB_LABEL){ openMiscJobPrompt('start'); return; }
   askConfirmJob(name);
+}
+/* ---- Misc job pop-up ----
+   mode 'start': the tech is starting misc work now.
+   mode 'adjust': an admin is adding a misc job in Adjust Times. */
+let miscJobMode = 'start';
+function openMiscJobPrompt(mode){
+  miscJobMode = mode || 'start';
+  document.getElementById('miscJobName').value = '';
+  document.getElementById('miscJobDesc').value = '';
+  openModal('modalMiscJob');
+  setTimeout(()=>document.getElementById('miscJobName').focus(), 80);
+}
+function cancelMiscJob(){
+  closeModal('modalMiscJob');
+  const input = document.getElementById('jobNameInput2');
+  if(input && miscJobMode==='start') input.value = '';
+}
+function confirmMiscJob(){
+  const name = document.getElementById('miscJobName').value.replace(/\s+/g,' ').trim();
+  const desc = document.getElementById('miscJobDesc').value.trim();
+  if(!name){ showToast('Name the work you\'re doing (for example "Cleaning van")'); document.getElementById('miscJobName').focus(); return; }
+  if(!desc){ showToast('Add a short description of the work'); document.getElementById('miscJobDesc').focus(); return; }
+  const realJob = officialJobName(name, PINNED_JOB_LABELS.filter(l=>l!==MISC_JOB_LABEL));
+  if(realJob){ showToast(`"${realJob}" is already on the job list — pick it from the list instead of Misc`); return; }
+  const fullName = MISC_PREFIX + name;
+  closeModal('modalMiscJob');
+  if(miscJobMode === 'adjust'){ addAdjustMiscJobLog(fullName, desc); return; }
+  if(!todayEntry) return;
+  const active = activeJobLog();
+  if(active) active.endedAt = nowIso();
+  todayEntry.jobLogs.push({ id: uid('JL'), jobName: fullName, jobId: null, miscDescription: desc, startedAt: nowIso(), endedAt: null });
+  persistToday();
+  renderToday();
+  const input = document.getElementById('jobNameInput2');
+  if(input) input.value = '';
+  showToast(`Started ${fullName}`);
+}
+// Job name for screens and reports, with a misc job's description under it
+function jobNameHtml(jl){
+  return escapeHtml(jl.jobName) + (jl.miscDescription ? `<div style="font-size:11.5px;color:var(--muted);font-weight:500;margin-top:2px;">${escapeHtml(jl.miscDescription)}</div>` : '');
 }
 document.addEventListener('click', (e)=>{
   const box = document.getElementById('jobSearchResults');
@@ -5263,6 +5322,7 @@ function renderToday(){
           <div class="card-eyebrow">Vehicle: ${escapeHtml(todayEntry.vehicle)}</div>
           <div class="timer-box">
             <div class="job-name">${escapeHtml(active.jobName)}</div>
+            ${active.miscDescription ? `<div style="font-size:13px;color:var(--muted);margin-top:2px;">${escapeHtml(active.miscDescription)}</div>` : ''}
             <div class="job-since">Since ${fmtTime(active.startedAt)}</div>
             <div class="job-elapsed">${elapsed}</div>
           </div>
@@ -5379,7 +5439,7 @@ function renderEmployeeReport(){
   matches.forEach(e=>{
     e.jobLogs.forEach(jl=>{
       const dur = fmtDuration((jl.endedAt?new Date(jl.endedAt):new Date()) - new Date(jl.startedAt));
-      jobRows.push(`<tr><td>${fmtDateShort(e.date)}</td><td>${escapeHtml(jl.jobName)}</td><td>${fmtTime(jl.startedAt)}</td><td>${jl.endedAt?fmtTime(jl.endedAt):'In progress'}</td><td>${dur}</td></tr>`);
+      jobRows.push(`<tr><td>${fmtDateShort(e.date)}</td><td>${jobNameHtml(jl)}</td><td>${fmtTime(jl.startedAt)}</td><td>${jl.endedAt?fmtTime(jl.endedAt):'In progress'}</td><td>${dur}</td></tr>`);
     });
   });
   const jobsTable = jobRows.length
@@ -5710,7 +5770,7 @@ function openMyDayDetail(dateStr){
   } else {
     const rows = entry.jobLogs.map(jl=>{
       const ms = (jl.endedAt?new Date(jl.endedAt):new Date()) - new Date(jl.startedAt);
-      return `<tr><td>${escapeHtml(jl.jobName)}</td><td>${fmtTime(jl.startedAt)}&ndash;${jl.endedAt?fmtTime(jl.endedAt):'now'}</td><td>${fmtDuration(ms)}</td></tr>`;
+      return `<tr><td>${jobNameHtml(jl)}</td><td>${fmtTime(jl.startedAt)}&ndash;${jl.endedAt?fmtTime(jl.endedAt):'now'}</td><td>${fmtDuration(ms)}</td></tr>`;
     }).join('');
     wrap.innerHTML = `<table class="report-table"><thead><tr><th>Job</th><th>Time</th><th>Hours</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
@@ -5776,7 +5836,7 @@ function renderDetailedLaborReport(){
         const ms = (jl.endedAt?new Date(jl.endedAt):new Date()) - new Date(jl.startedAt);
         attributedMs += ms;
         const cost = ms/3600000*rate;
-        dayRows += `<tr><td>${escapeHtml(e.employeeName)}${otTag}${staleTag}</td><td>${escapeHtml(jl.jobName)}</td><td>${fmtDuration(ms)}</td><td>$${cost.toFixed(2)}</td></tr>`;
+        dayRows += `<tr><td>${escapeHtml(e.employeeName)}${otTag}${staleTag}</td><td>${jobNameHtml(jl)}</td><td>${fmtDuration(ms)}</td><td>$${cost.toFixed(2)}</td></tr>`;
         dayMs += ms; dayCost += cost;
       });
       const remainderMs = totalMs - attributedMs;
@@ -5840,7 +5900,7 @@ function jobReportData(jobName, from, to){
       const correctAmount = jl.endedAt ? (ms/3600000)*weekRate : 0; // sessions still in progress aren't sendable yet
       const owed = Math.max(0, correctAmount - (jl.syncedAmount||0));
       const isSynced = !!jl.endedAt && owed<0.01;
-      sessionRows.push({ date:e.date, name:e.employeeName, start:jl.startedAt, end:jl.endedAt, ms, synced:isSynced, jobId:jl.jobId||null });
+      sessionRows.push({ date:e.date, name:e.employeeName, start:jl.startedAt, end:jl.endedAt, ms, synced:isSynced, jobId:jl.jobId||null, desc: jl.miscDescription||'' });
       if(!perEmp[e.employeeName]) perEmp[e.employeeName] = { totalMs:0, unsyncedMs:0, unsyncedCost:0, jobId:jl.jobId||null };
       perEmp[e.employeeName].totalMs += ms;
       if(!isSynced && jl.endedAt){
@@ -5857,7 +5917,7 @@ function jobReportData(jobName, from, to){
 // FULL view for one job — exactly the original Job report layout
 function jobReportFullHtml(jobName, d, from, to){
   const sessionsTable = `<table class="report-table"><thead><tr><th>Date</th><th>Employee</th><th>Start</th><th>End</th><th>Hours</th><th>Sent?</th></tr></thead><tbody>
-    ${d.sessionRows.map(r=>`<tr><td>${fmtDateShort(r.date)}</td><td>${escapeHtml(r.name)}</td><td>${fmtTime(r.start)}</td><td>${r.end?fmtTime(r.end):'In progress'}</td><td>${fmtDuration(r.ms)}</td><td>${r.synced?'✅':'—'}</td></tr>`).join('')}
+    ${d.sessionRows.map(r=>`<tr><td>${fmtDateShort(r.date)}</td><td>${escapeHtml(r.name)}${r.desc?`<div style="font-size:11.5px;color:var(--muted);">${escapeHtml(r.desc)}</div>`:''}</td><td>${fmtTime(r.start)}</td><td>${r.end?fmtTime(r.end):'In progress'}</td><td>${fmtDuration(r.ms)}</td><td>${r.synced?'✅':'—'}</td></tr>`).join('')}
   </tbody></table>`;
   const perEmpTable = `<table class="report-table"><thead><tr><th>Employee</th><th>Total</th><th>Not yet sent</th><th></th></tr></thead><tbody>
     ${d.empNames.map(n=>{
@@ -6131,12 +6191,25 @@ function renderAdjustForm(){
 // Adds a job to the day being edited. Its times start out matching the
 // day's first shift (or the end of the last job, if there already is one),
 // ready to adjust.
+// Adds a misc job (named + described in the Misc pop-up) to the day being edited
+function addAdjustMiscJobLog(fullName, desc){
+  if(!adjustDraft) return;
+  const firstShift = adjustDraft.shifts.find(sh=>sh.clockInAt) || null;
+  const lastJob = adjustDraft.jobLogs[adjustDraft.jobLogs.length-1];
+  const lastShift = [...adjustDraft.shifts].reverse().find(sh=>sh.clockOutAt) || null;
+  const start = (lastJob && lastJob.endedAt) || (firstShift && firstShift.clockInAt) || new Date(`${adjustDraft.date}T09:00`).toISOString();
+  const end = (lastShift && new Date(lastShift.clockOutAt) > new Date(start)) ? lastShift.clockOutAt : null;
+  adjustDraft.jobLogs.push({ id: uid('JL'), jobName: fullName, jobId: null, miscDescription: desc, startedAt: start, endedAt: end });
+  normalizeAdjustDraftDates();
+  renderAdjustForm();
+}
 function addAdjustJobLog(){
   const input = document.getElementById('adjustNewJobName');
   const typed = (input.value||'').trim();
   if(!typed){ showToast('Type or pick a job name'); return; }
   const known = officialJobName(typed, [...PINNED_JOB_LABELS, PRINTING_JOB_LABEL]);
   if(!known){ showToast(`"${typed}" isn't on the job list — pick one from the list`); return; }
+  if(known === MISC_JOB_LABEL){ input.value = ''; openMiscJobPrompt('adjust'); return; }
   const name = known;
   const firstShift = adjustDraft.shifts.find(sh=>sh.clockInAt) || null;
   const lastJob = adjustDraft.jobLogs[adjustDraft.jobLogs.length-1];
