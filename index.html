@@ -995,7 +995,7 @@ const BACKEND_READY = CONFIG.API_URL && CONFIG.API_URL.indexOf('REPLACE_WITH') !
 // update-check below fetches the live index.html and compares this value to
 // notice a new deploy even on a device that's had the app open all day and
 // hasn't reloaded on its own. See project log, 2026-09-22.
-const BUILD_ID = "2026-11-24T11-20";
+const BUILD_ID = "2026-11-25T23-30";
 
 /* ============ DARK MODE ============ */
 const DARK_MODE_KEY = 'vodaTimeTrackerDarkMode';
@@ -1850,27 +1850,41 @@ async function setLaborSide(jobId, side, jobName){
   laborFixOpenKey = null;
   renderLaborApproval();
 }
-async function pushLaborCostToJobTracker(jobId, employeeName, amount, note){
-  const res = await fetch(JOB_TRACKER_GETALL_URL());
-  if(!res.ok) throw new Error('Could not reach Job Tracker');
-  const data = await res.json();
-  const jobs = jobTrackerJobsOrThrow(data);
-  const job = jobs.find(j=>j.id===jobId);
-  if(!job) throw new Error('That job no longer exists in Job Tracker (may have been archived).');
-  const side = laborSideFor(jobId);
-  const sc = job.scopes && job.scopes[side];
-  if(!sc) throw new Error(`This job has no ${laborSideLabel(side)} section in Job Tracker.`);
-  if(!Array.isArray(sc.laborCosts)) sc.laborCosts = [];
-  sc.laborCosts.push({ id: uid('TTLC'), amount, date: todayStr(), note });
-  job.updatedAt = new Date().toISOString();
+// Nov 2026: labor goes to Job Tracker as "add these lines" only. The whole
+// job list is never downloaded and sent back anymore, so nobody's edits in
+// Job Tracker can be overwritten, and Job Tracker's key can't read money or
+// replace jobs. Needs Job Tracker's Google script v3.4 or newer.
+async function addLaborLinesToJobTracker(lines){
   const postRes = await fetch(JOB_TRACKER_API_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ action: 'saveJobs', key: JOB_TRACKER_KEY, data: jobs })
+    body: JSON.stringify({ action: 'addLaborCosts', key: JOB_TRACKER_KEY, data: { lines } })
   });
-  if(!postRes.ok) throw new Error('Job Tracker rejected the update');
-  const postData = await postRes.json().catch(()=>({}));
-  if(postData && postData.error) throw new Error(postData.error);
+  if(!postRes.ok) throw new Error('Could not reach Job Tracker');
+  const out = await postRes.json().catch(()=>null);
+  if(!out) throw new Error('Job Tracker sent back an unreadable answer');
+  if(out.error === 'unknown action') throw new Error("Job Tracker's Google script needs the v3.4 update before hours can be sent");
+  if(out.error) throw new Error(out.error);
+  if(!Array.isArray(out.added) || !Array.isArray(out.skipped)) throw new Error("Job Tracker's Google script needs the v3.4 update before hours can be sent");
+  return out;
+}
+// Same line, same id: if a send is repeated (e.g. the "mark as sent" save
+// failed afterwards), Job Tracker recognizes the id and doesn't add it twice.
+function laborLineId(l){
+  const src = [l.jobId, l.date, ...(l.logs||[]).map(r=>`${r.entryId}:${r.logId}:${r.correct}`), Number(l.amount).toFixed(2)].join('|');
+  let h = 5381; for(let i=0;i<src.length;i++){ h = ((h<<5) + h + src.charCodeAt(i)) >>> 0; }
+  return 'TTLC-' + h.toString(36) + '-' + src.length.toString(36);
+}
+function laborSkipMessage(s){
+  if(s && s.reason==='noside') return `This job has no ${laborSideLabel(s.side)} section in Job Tracker.`;
+  if(s && s.reason==='missing') return 'That job no longer exists in Job Tracker (may have been archived).';
+  return 'Job Tracker could not add this line' + (s && s.reason ? ` (${s.reason})` : '') + '.';
+}
+async function pushLaborCostToJobTracker(jobId, employeeName, amount, note){
+  const line = { id: uid('TTLC'), jobId, side: laborSideFor(jobId), amount, date: todayStr(), note };
+  const out = await addLaborLinesToJobTracker([line]);
+  const skip = out.skipped.find(s=>s.id===line.id);
+  if(skip) throw new Error(laborSkipMessage(skip));
 }
 // Fires when an employee clocks out (including each time, if they're called
 // back in later and clock out again) — not the instant each job ends. This
@@ -2193,34 +2207,16 @@ function renderLaborApproval(){
 // One round trip to Job Tracker for the whole week: fetch every job once,
 // add all the week's lines, save once. Returns which lines made it.
 async function pushLaborBatchToJobTracker(lines){
-  const res = await fetch(JOB_TRACKER_GETALL_URL());
-  if(!res.ok) throw new Error('Could not reach Job Tracker');
-  const data = await res.json();
-  const jobs = jobTrackerJobsOrThrow(data);
+  const wire = lines.map(l=>({ id: laborLineId(l), jobId: l.jobId, side: laborSideFor(l.jobId), amount: l.amount, date: l.date, note: l.note }));
+  const out = await addLaborLinesToJobTracker(wire);
+  const skipById = new Map(out.skipped.map(s=>[s.id, s]));
   const sent = [], skipped = [];
-  lines.forEach(l=>{
-    const job = jobs.find(j=>j.id===l.jobId);
-    if(!job){ skipped.push({ line:l, reason:'job no longer in Job Tracker' }); return; }
-    const side = laborSideFor(l.jobId);
-    const sc = job.scopes && job.scopes[side];
-    if(!sc){ skipped.push({ line:l, reason:`job has no ${laborSideLabel(side)} section` }); return; }
-    if(Math.abs(l.amount) >= 0.01){
-      if(!Array.isArray(sc.laborCosts)) sc.laborCosts = [];
-      sc.laborCosts.push({ id: uid('TTLC'), amount: l.amount, date: l.date, note: l.note });
-      job.updatedAt = new Date().toISOString();
-    }
-    sent.push(l);
+  lines.forEach((l,i)=>{
+    const s = skipById.get(wire[i].id);
+    if(s){
+      skipped.push({ line:l, reason: s.reason==='noside' ? `job has no ${laborSideLabel(s.side)} section` : s.reason==='missing' ? 'job no longer in Job Tracker' : (s.reason||'not added') });
+    } else sent.push(l);
   });
-  if(sent.some(l=>Math.abs(l.amount)>=0.01)){
-    const postRes = await fetch(JOB_TRACKER_API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'saveJobs', key: JOB_TRACKER_KEY, data: jobs })
-    });
-    if(!postRes.ok) throw new Error('Job Tracker rejected the update');
-    const postData = await postRes.json().catch(()=>({}));
-    if(postData && postData.error) throw new Error(postData.error);
-  }
   return { sent, skipped };
 }
 async function approveLaborWeek(sched, weekStart){
