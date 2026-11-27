@@ -995,7 +995,7 @@ const BACKEND_READY = CONFIG.API_URL && CONFIG.API_URL.indexOf('REPLACE_WITH') !
 // update-check below fetches the live index.html and compares this value to
 // notice a new deploy even on a device that's had the app open all day and
 // hasn't reloaded on its own. See project log, 2026-09-22.
-const BUILD_ID = "2026-11-25T23-30";
+const BUILD_ID = "2026-11-27T13-00";
 
 /* ============ DARK MODE ============ */
 const DARK_MODE_KEY = 'vodaTimeTrackerDarkMode';
@@ -1068,7 +1068,7 @@ let vehicles = [...DEFAULT_VEHICLES];
 let jobNameList = [];  // manually managed fallback/supplement job names
 let jobTrackerNames = []; // fetched live from Job Tracker
 let employees = DEFAULT_EMPLOYEES.map(e=>({ name:e.name, hourlyRate:e.hourlyRate||0, jobTitle:e.jobTitle||'Operations', perms:{...e.perms} }));
-let settings = { loginPin: '1234' };
+let settings = {};
 let auditLog = [];
 let signoffs = [];
 let scopeSheets = []; // one per job: header info + an array of rooms, each with its own scope + a dated readings log
@@ -1177,8 +1177,9 @@ function closeModalBack(id){
 // changed (see confirmChangeLoginPin).
 const PIN_UNLOCK_KEY = 'vodaTimeTrackerPinUnlocked';
 const DEFAULT_LOGIN_PIN = '1234';
+// Returns true (loaded), 'pin' (PIN missing or wrong), or false (couldn't load)
 async function loadInitialData(){
-  if(!BACKEND_READY){ renderSetupScreen(); return; }
+  if(!BACKEND_READY){ renderSetupScreen(); return false; }
   try{
     const data = await apiGetAll();
     entries = overlayPendingEntries(data.entries || []);
@@ -1186,26 +1187,26 @@ async function loadInitialData(){
     vehicles = (data.vehicles && data.vehicles.length) ? data.vehicles : [...DEFAULT_VEHICLES];
     jobNameList = data.jobNames || [];
     employees = (data.employees && data.employees.length) ? data.employees : DEFAULT_EMPLOYEES.map(e=>({ name:e.name, hourlyRate:e.hourlyRate||0, jobTitle:e.jobTitle||'Operations', perms:{...e.perms} }));
-    settings = (data.settings && data.settings.loginPin) ? data.settings : { loginPin: DEFAULT_LOGIN_PIN };
+    settings = data.settings || {};
     auditLog = data.auditLog || [];
     signoffs = data.signoffs || [];
     scopeSheets = data.scopeSheets || [];
+    pinRejectedShown = false;
     fetchJobTrackerNames();
+    return true;
   }catch(e){
+    if(e instanceof PinRejectedError){ localStorage.removeItem(PIN_UNLOCK_KEY); return 'pin'; }
     console.error('load failed', e);
     renderSetupScreen(true);
+    return false;
   }
 }
 function boot(){
+  if(!storedLoginPin()){ showPinGate(); return; }
   document.getElementById('authGateBox').innerHTML = `<div class="gate-spinner"></div>`;
-  loadInitialData().then(()=>{
-    const unlockedWith = localStorage.getItem(PIN_UNLOCK_KEY);
-    const currentPin = settings.loginPin || DEFAULT_LOGIN_PIN;
-    if(unlockedWith && unlockedWith === currentPin){
-      proceedPastPin();
-    } else {
-      showPinGate();
-    }
+  loadInitialData().then(r=>{
+    if(r===true) proceedPastPin();
+    else if(r==='pin') showPinGate();
   });
 }
 function proceedPastPin(){
@@ -1224,13 +1225,15 @@ function showPinGate(){
     <button class="btn btn-gold" onclick="confirmLoginPin()">Unlock</button>`;
   setTimeout(()=>{ const el = document.getElementById('loginPinInput'); if(el) el.focus(); }, 60);
 }
-function confirmLoginPin(){
+async function confirmLoginPin(){
   const input = document.getElementById('loginPinInput');
   const pin = input.value.trim();
-  const correct = settings.loginPin || DEFAULT_LOGIN_PIN;
-  if(pin !== correct){ showToast('Incorrect PIN'); input.value=''; return; }
+  if(!pin) return;
   localStorage.setItem(PIN_UNLOCK_KEY, pin);
-  proceedPastPin();
+  document.getElementById('authGateBox').innerHTML = `<div class="gate-spinner"></div>`;
+  const r = await loadInitialData();
+  if(r===true){ proceedPastPin(); return; }
+  if(r==='pin'){ showPinGate(); showToast('Incorrect PIN'); }
 }
 function headerLogoSrc(){
   const img = document.querySelector('.brand-mark img');
@@ -1292,19 +1295,22 @@ async function hashPin(pin){
   const buf = await crypto.subtle.digest('SHA-256', data);
   return [...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('');
 }
+// The admin-PIN fingerprint never leaves Google anymore. This device
+// remembers "verified for the PIN set at <time>"; resetting someone's admin
+// PIN changes that time, so every device asks again.
 function adminVerifiedOnDevice(name){
   const emp = employees.find(e=>e.name===name);
-  if(!emp || !emp.adminPinHash) return false;
-  return localStorage.getItem(ADMIN_VERIFIED_KEY) === name + '|' + emp.adminPinHash;
+  if(!emp || !emp.hasAdminPin) return false;
+  return localStorage.getItem(ADMIN_VERIFIED_KEY) === name + '|' + (emp.adminPinSetAt || 'set');
 }
-function markAdminVerified(name, hash){
-  localStorage.setItem(ADMIN_VERIFIED_KEY, name + '|' + hash);
+function markAdminVerified(name, stamp){
+  localStorage.setItem(ADMIN_VERIFIED_KEY, name + '|' + (stamp || 'set'));
 }
 // Every way into the app as a specific person goes through here.
 function beginSignIn(name){
   const emp = employees.find(e=>e.name===name);
   if(!hasAnyPerm(emp) || adminVerifiedOnDevice(name)){ selectEmployee(name); return; }
-  if(emp.adminPinHash) showAdminPinGate(name); else showCreateAdminPin(name);
+  if(emp.hasAdminPin) showAdminPinGate(name); else showCreateAdminPin(name);
 }
 function adminGateShell(inner){
   document.getElementById('authGate').style.display = 'flex';
@@ -1340,8 +1346,14 @@ async function confirmAdminPin(name){
   const emp = employees.find(e=>e.name===name);
   if(!emp || !pin) return;
   const h = await hashPin(pin);
-  if(h !== emp.adminPinHash){ showToast('Incorrect admin PIN'); input.value=''; return; }
-  markAdminVerified(name, h);
+  let res;
+  try{ res = await apiPost('verifyAdmin', { name, pinHash: h }); }catch(e){ showToast('Could not check — check your connection'); return; }
+  if(!res || !res.ok){
+    showToast(res && res.error==='locked' ? 'Too many wrong tries — wait 10 minutes and try again' : 'Incorrect admin PIN');
+    input.value=''; return;
+  }
+  emp.adminPinSetAt = res.adminPinSetAt;
+  markAdminVerified(name, res.adminPinSetAt);
   finishAdminGate(name);
 }
 async function confirmCreateAdminPin(name){
@@ -1349,14 +1361,19 @@ async function confirmCreateAdminPin(name){
   const p2 = document.getElementById('newAdminPin2').value.trim();
   if(!/^\d{4,}$/.test(p1)){ showToast('Use at least 4 digits'); return; }
   if(p1 !== p2){ showToast("The two PINs don't match"); document.getElementById('newAdminPin2').value=''; return; }
-  if(p1 === (settings.loginPin || DEFAULT_LOGIN_PIN)){ showToast("Pick something different from the shared PIN"); return; }
+  if(p1 === storedLoginPin()){ showToast("Pick something different from the shared PIN"); return; }
   const emp = employees.find(e=>e.name===name);
   if(!emp) return;
   const h = await hashPin(p1);
   emp.adminPinHash = h;
   const ok = await saveEmployees();
-  if(!ok){ emp.adminPinHash = ''; return; }
-  markAdminVerified(name, h);
+  if(!ok){ delete emp.adminPinHash; return; }
+  if(!(lastEmployeeSave.pinSetFor || []).includes(name)){
+    showToast(name + ' already has an admin PIN — enter it instead');
+    showAdminPinGate(name); return;
+  }
+  const fresh = employees.find(e=>e.name===name);
+  markAdminVerified(name, fresh && fresh.adminPinSetAt);
   showToast('Admin PIN saved');
   finishAdminGate(name);
 }
@@ -1417,7 +1434,7 @@ async function refreshDataFromServer(){
     const data = await apiGetAll();
     if(data.entries) entries = overlayPendingEntries(data.entries);
     if(data.employees && data.employees.length) employees = data.employees;
-    if(data.settings && data.settings.loginPin) settings = data.settings;
+    if(data.settings) settings = data.settings;
     if(data.auditLog) auditLog = data.auditLog;
     if(data.signoffs) signoffs = data.signoffs;
     if(data.scopeSheets) scopeSheets = data.scopeSheets;
@@ -1457,6 +1474,7 @@ async function refreshDataFromServer(){
       }
     }
   }catch(e){
+    if(e instanceof PinRejectedError){ handlePinRejected(); return; }
     console.warn('Background refresh failed — will retry on the next tick', e);
   }
   renderToday();
@@ -1513,7 +1531,7 @@ function checkMyOwnUnresolvedEntries(){
 /* ============ MANAGE EMPLOYEES (draft + explicit Save/Cancel) ============ */
 let employeesDraft = null;
 function openManageEmployees(){
-  employeesDraft = employees.map(e=>({ name:e.name, _origName:e.name, hourlyRate:e.hourlyRate||0, jobTitle:e.jobTitle==='Admin'?'Admin':'Operations', paySchedule:(e.jobTitle!=='Admin' && e.paySchedule==='weekly')?'weekly':'biweekly', canPrint:canLogPrinting(e), adminPinHash:e.adminPinHash||'', archived:!!e.archived, perms:{...e.perms} }));
+  employeesDraft = employees.map(e=>({ name:e.name, _origName:e.name, hourlyRate:e.hourlyRate||0, jobTitle:e.jobTitle==='Admin'?'Admin':'Operations', paySchedule:(e.jobTitle!=='Admin' && e.paySchedule==='weekly')?'weekly':'biweekly', canPrint:canLogPrinting(e), hasAdminPin:!!e.hasAdminPin, archived:!!e.archived, perms:{...e.perms} }));
   renderEmployeeList();
   document.getElementById('employeeNameInput').value = '';
   openModal('modalEmployees');
@@ -1558,8 +1576,8 @@ function renderEmployeeList(){
         <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" ${p.adjustTimes?'checked':''} onchange="setDraftPermission('${key}','adjustTimes',this.checked)"> Adjust times</label>
       </div>
       ${hasAnyPerm(emp) ? `<div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);">
-        <span>Admin PIN: <b style="color:var(--ink);">${emp.adminPinHash ? 'Set' : 'Not set yet \u2014 they\'ll create one at their next sign-in'}</b></span>
-        ${emp.adminPinHash ? `<button class="chip-sm" style="cursor:pointer;" onclick="resetDraftAdminPin('${key}')">Reset PIN</button>` : ''}
+        <span>Admin PIN: <b style="color:var(--ink);">${emp.hasAdminPin ? 'Set' : 'Not set yet \u2014 they\'ll create one at their next sign-in'}</b></span>
+        ${emp.hasAdminPin ? `<button class="chip-sm" style="cursor:pointer;" onclick="resetDraftAdminPin('${key}')">Reset PIN</button>` : ''}
       </div>` : ''}
     </div>`;
   };
@@ -1605,7 +1623,8 @@ function resetDraftAdminPin(origName){
   const emp = employeesDraft.find(e=>e._origName===origName);
   if(!emp) return;
   if(!confirm(`Reset ${emp.name}'s admin PIN? They'll be asked to create a new one the next time they sign in. Takes effect when you tap Save Changes.`)) return;
-  emp.adminPinHash = '';
+  emp.hasAdminPin = false;
+  emp.resetAdminPin = true;
   renderEmployeeList();
 }
 function setDraftJobTitle(origName, val){
@@ -1677,7 +1696,10 @@ async function saveEmployeeEdits(){
   const draftCopy = employeesDraft.map(e=>{
     const copy = { name:e.name.trim(), hourlyRate:e.hourlyRate||0, jobTitle:e.jobTitle==='Admin'?'Admin':'Operations', paySchedule:(e.jobTitle!=='Admin' && e.paySchedule==='weekly')?'weekly':'biweekly', archived:!!e.archived, perms:{...e.perms} };
     if(e.canPrint) copy.canPrint = true;
-    if(e.adminPinHash) copy.adminPinHash = e.adminPinHash;
+    // Google keeps each admin PIN; only a reset (or a rename) has to be passed along
+    if(e.resetAdminPin) copy.resetAdminPin = true;
+    else if(e.hasAdminPin) copy.hasAdminPin = true;
+    if(e._origName && e._origName !== copy.name) copy.prevName = e._origName;
     return copy;
   });
   employeesDraft = null;
@@ -1692,7 +1714,7 @@ async function saveEmployeeEdits(){
 function openAdminMenu(){
   if(!adminVerifiedOnDevice(currentUser.name)){
     const emp = employees.find(e=>e.name===currentUser.name);
-    if(emp && emp.adminPinHash) showAdminPinGate(currentUser.name); else showCreateAdminPin(currentUser.name);
+    if(emp && emp.hasAdminPin) showAdminPinGate(currentUser.name); else showCreateAdminPin(currentUser.name);
     return;
   }
   const p = currentPerms();
@@ -1728,7 +1750,9 @@ async function confirmChangeLoginPin(){
   settings.loginPin = pin;
   try{
     const res = await apiPost('saveSettings', settings);
-    if(!res || !res.ok){ showToast('Save failed — backend rejected the update'); return; }
+    if(!res || !res.ok){ delete settings.loginPin; showToast('Save failed — backend rejected the update'); return; }
+    delete settings.loginPin;                    // the app never keeps the PIN in its data
+    localStorage.setItem(PIN_UNLOCK_KEY, pin);   // this device stays unlocked with the new one
     document.getElementById('newLoginPinInput').value = '';
     showToast('Login PIN updated');
     closeModalBack('modalLoginPin');
@@ -3045,19 +3069,38 @@ function printActiveModal(){
 }
 
 /* ============ BACKEND ============ */
+// Nov 2026 lockdown: every request carries the shared PIN, and Google checks
+// it before sending or saving anything (needs Time Tracker script v9).
+function storedLoginPin(){ return localStorage.getItem(PIN_UNLOCK_KEY) || ''; }
+class PinRejectedError extends Error {}
+let pinRejectedShown = false;
+// The PIN was changed on another device (or is wrong): back to the PIN screen.
+function handlePinRejected(){
+  localStorage.removeItem(PIN_UNLOCK_KEY);
+  if(pinRejectedShown) return;
+  pinRejectedShown = true;
+  document.getElementById('authGate').style.display = 'flex';
+  showPinGate();
+  showToast('The Time Tracker PIN has changed — enter the new one');
+}
 async function apiGetAll(){
-  const res = await fetch(`${CONFIG.API_URL}?action=getAll`);
+  const res = await fetch(`${CONFIG.API_URL}?action=getAll&pin=${encodeURIComponent(storedLoginPin())}`);
   if(!res.ok) throw new Error('network');
-  return res.json();
+  const data = await res.json();
+  if(data && data.error === 'pin') throw new PinRejectedError('pin');
+  if(!data || data.error) throw new Error((data && data.error) || 'bad answer');
+  return data;
 }
 async function apiPost(action, data){
   const res = await fetch(CONFIG.API_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ action, data })
+    body: JSON.stringify({ action, data, pin: storedLoginPin() })
   });
   if(!res.ok) throw new Error('network');
-  return res.json();
+  const out = await res.json();
+  if(out && out.error === 'pin') handlePinRejected();
+  return out;
 }
 async function loadData(){
   if(!BACKEND_READY){ renderSetupScreen(); return; }
@@ -3284,9 +3327,12 @@ async function saveJobNames(){
     return true;
   }catch(e){ showToast('Save failed — check your connection'); return false; }
 }
+let lastEmployeeSave = {};
 async function saveEmployees(){
   try{
     const res = await apiPost('saveEmployees', employees);
+    lastEmployeeSave = res || {};
+    if(res && res.ok && Array.isArray(res.employees)) employees = res.employees; // Google's copy: who has an admin PIN, and since when
     if(!res || !res.ok){ showToast('Save failed — backend rejected the update. Make sure the Apps Script was redeployed as a NEW VERSION after the last update.'); return false; }
     return true;
   }catch(e){ showToast('Save failed — check your connection'); return false; }
